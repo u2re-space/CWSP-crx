@@ -127,7 +127,7 @@ export const __dirname = resolve(import.meta.dirname, "./");
 const manifest = await readFile(resolve(__dirname, "./src/crx/manifest.json"), { encoding: "utf8" }).then(JSON.parse);
 
 const crxRoot = resolve(__dirname, "./src/crx");
-const ALL_VIEW_IDS = ["viewer", "editor", "workcenter", "explorer", "settings", "history", "home", "print", "airpad", "network"];
+const ALL_VIEW_IDS = ["viewer", "editor", "workcenter", "explorer", "settings", "history", "home", "print", "airpad", "network", "calendar"];
 const DEFAULT_VIEWS_BY_MODE = {
     // WHY: NTP Speed Dial opens Explorer (`/bookmarks/`, OPFS `/user/`). Without
     // `explorer` here, `__RS_VIEW_EXPLORER__=false` → no window loader → placeholder.

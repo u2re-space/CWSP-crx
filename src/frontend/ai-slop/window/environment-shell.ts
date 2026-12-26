@@ -99,6 +99,7 @@ function mergeNativeOpt(viewId: string, opts?: ViewOptions): ViewOptions {
 
 const CWSP_VIEW_LOADERS: WorkspaceViewLoaderMap = {
     network: () => import("views/network") as any,
+    calendar: () => import("views/calendar") as any,
     settings: () => import("views/settings") as any,
     explorer: () => import("views/explorer") as any,
     viewer: () => import("views/viewer") as any,
@@ -113,6 +114,7 @@ const CWSP_VIEW_LOADERS: WorkspaceViewLoaderMap = {
 const CWSP_LAUNCHER_VIEWS = [
     "home",
     "network",
+    "calendar",
     "settings",
     "explorer",
     "viewer",
@@ -426,6 +428,7 @@ export class EnvironmentShell extends ShellBase {
             startNativeViewIds,
             viewTitles: {
                 network: "Network",
+                calendar: "Calendar",
                 settings: "Settings",
                 explorer: "Explorer",
                 viewer: "Markdown",
@@ -513,6 +516,7 @@ export class EnvironmentShell extends ShellBase {
                 "viewer",
                 "markdown",
                 "network",
+                "calendar",
                 "history",
                 "workcenter",
                 "editor"
