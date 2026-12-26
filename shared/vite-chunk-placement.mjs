@@ -84,6 +84,7 @@ export const fontRegistryCodeSplittingGroups = [
     { name: "vendor-fonts-inter-italic", test: /font-registry-inter-italic/, priority: 180 },
     { name: "vendor-fonts-display-roman", test: /font-registry-display-roman/, priority: 180 },
     { name: "vendor-fonts-display-italic", test: /font-registry-display-italic/, priority: 180 },
+    { name: "vendor-fonts-mono", test: /font-registry-mono/, priority: 180 },
 ];
 
 export const rolldownCodeSplittingGroups = [
