@@ -60,8 +60,7 @@
     },
     "host_permissions": [
         "<all_urls>",
-        "file://**/*",
-        "file:///**/*",
+        "file:///*",
         "https://u2re.space/*",
         "https://*.u2re.space/*"
     ],

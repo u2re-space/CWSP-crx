@@ -642,7 +642,15 @@ const toViewerUrl = (source?: string | null, markdownKey?: string | null) => {
         p.set("src", toFetchableMarkdownUrl(source));
     }
     if (markdownKey) p.set("mdk", markdownKey);
-    if (isFileUrl) p.set("origin", "file");
+    if (isFileUrl) {
+        p.set("origin", "file");
+        try {
+            const name = decodeURIComponent(new URL(source!).pathname.split("/").pop() || "");
+            if (name) p.set("filename", name);
+        } catch {
+            /* ignore malformed file URL */
+        }
+    }
     return `${VIEWER_URL}?${p}`;
 };
 
@@ -1661,6 +1669,45 @@ const findTabIdForFileUrl = async (fileUrl: string, preferId?: number): Promise<
     return -1;
 };
 
+const fileAccessNotified = new Set<string>();
+
+const isFileSchemeAccessAllowed = (): Promise<boolean> =>
+    new Promise((resolve) => {
+        try {
+            const ext = (chrome as unknown as {
+                extension?: {
+                    isAllowedFileSchemeAccess?: (cb: (allowed: boolean) => void) => void;
+                };
+            }).extension;
+            if (typeof ext?.isAllowedFileSchemeAccess !== "function") {
+                resolve(true);
+                return;
+            }
+            ext.isAllowedFileSchemeAccess((allowed) => resolve(Boolean(allowed)));
+        } catch {
+            resolve(true);
+        }
+    });
+
+const notifyFileSchemeAccess = (url: string): void => {
+    if (fileAccessNotified.has(url)) return;
+    fileAccessNotified.add(url);
+    try {
+        chrome.notifications?.create?.(
+            "cwsp-file-scheme-access",
+            {
+                type: "basic",
+                iconUrl: chrome.runtime.getURL("icons/icon-128.png"),
+                title: "Allow local file access",
+                message: "To open local .md files in Markdown Viewer, enable “Allow access to file URLs” in chrome://extensions → CWSP-crx → Details, then reopen the file."
+            },
+            () => void chrome.runtime.lastError
+        );
+    } catch {
+        /* notifications optional */
+    }
+};
+
 const scrapeFileMarkdownTab = async (tabId: number): Promise<string> => {
     if (tabId <= 0) return "";
     /* WHY: Isolated-world func only — do not inject the Vite content-script loader
@@ -1696,7 +1743,13 @@ async function openFileMarkdownFromTab(tabId: number, url: string, prefetchedTex
         if (tabId > 0 && shouldThrottleMarkdownRedirect(tabId)) return false;
         let text = String(prefetchedText || "").trim();
         const sourceTabId = await findTabIdForFileUrl(url, tabId);
-        if (!text) text = await scrapeFileMarkdownTab(sourceTabId);
+        if (!text) {
+            if (!(await isFileSchemeAccessAllowed())) {
+                notifyFileSchemeAccess(url);
+                return false;
+            }
+            text = await scrapeFileMarkdownTab(sourceTabId);
+        }
         if (!text) return false;
         const key = await putMarkdownToSession(text);
         if (!key) return false;
@@ -1711,16 +1764,24 @@ async function openFileMarkdownFromTab(tabId: number, url: string, prefetchedTex
     });
 }
 
+const maybeOpenFileMarkdownTab = (tabId: number, url?: string | null): void => {
+    if (!url || !url.startsWith("file:") || !isMarkdownUrl(url)) return;
+    void openFileMarkdownFromTab(tabId, url).catch(console.warn);
+};
+
 chrome.webNavigation?.onDOMContentLoaded?.addListener?.((details) => {
     if (details.frameId !== 0) return;
-    if (details.url?.startsWith("file:")) return;
-    void openFileMarkdownFromTab(details.tabId, details.url).catch(console.warn);
+    maybeOpenFileMarkdownTab(details.tabId, details.url);
 });
 
 chrome.webNavigation?.onCompleted?.addListener?.((details) => {
     if (details.frameId !== 0) return;
-    if (details.url?.startsWith("file:")) return;
-    void openFileMarkdownFromTab(details.tabId, details.url).catch(console.warn);
+    maybeOpenFileMarkdownTab(details.tabId, details.url);
+});
+
+chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
+    if (changeInfo.status !== "complete") return;
+    maybeOpenFileMarkdownTab(tabId, changeInfo.url || tab?.url);
 });
 
 chrome.webRequest?.onHeadersReceived?.addListener?.((details): chrome.webRequest.BlockingResponse => {
