@@ -60,10 +60,16 @@ function readStartNativeViewIds(): string[] {
         const sp = new URLSearchParams(globalThis.location?.search || "");
         if (sp.get("native") !== "1" && sp.get("native") !== "true") return [];
         const view = (sp.get("view") || "").trim().toLowerCase();
-        /* Strip VDS mounts (`/cwsp/settings` → `settings`). */
+        /* Strip VDS router base (`/apps/viewer` → `viewer`) and legacy mounts (`/cwsp/settings` → `settings`). */
         let path = String(globalThis.location?.pathname || "")
             .replace(/^\/+|\/+$/g, "")
             .toLowerCase();
+        const routerBase = String(globalThis.document?.documentElement?.dataset?.cwspRouterBase || "")
+            .replace(/^\/+|\/+$/g, "")
+            .toLowerCase();
+        if (routerBase && routerBase !== "/" && (path === routerBase || path.startsWith(`${routerBase}/`))) {
+            path = path.slice(routerBase.length).replace(/^\/+/, "");
+        }
         const mount = path.match(/^(cwsp|markdown|kvm)\/(.+)$/);
         if (mount?.[2]) path = mount[2];
         /* Prefer path segment when present; `view=` survives rewrite to `/`. */
@@ -672,7 +678,16 @@ export class EnvironmentShell extends ShellBase {
             sp.set("shell", this.id);
             sp.set("native", "1");
             sp.set("view", id);
-            const path = `/${id}`;
+            const section = String(sp.get("section") || "")
+                .trim()
+                .toLowerCase()
+                .replace(/[^a-z0-9_-]/g, "");
+            sp.delete("section");
+            const base = String(document.documentElement?.dataset?.cwspRouterBase || "")
+                .trim()
+                .replace(/\/+$/, "");
+            const rel = id === "settings" && section ? `settings/${section}` : id;
+            const path = `${base}/${rel}`.replace(/\/{2,}/g, "/") || `/${rel}`;
             const next = `${path}?${sp.toString()}`;
             const cur = `${location.pathname}${location.search}${location.hash || ""}`;
             if (cur !== next) {
