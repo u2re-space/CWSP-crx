@@ -16,7 +16,7 @@ import { observe, ref } from "@fest-lib/object";
 import { preloadStyle, loadInlineStyle } from "@fest-lib/dom";
 import { ensureStyleSheet } from "@fest-lib/icon";
 import { initializeAppCanvasLayer, refreshAppWallpaperPaint, restoreWallpaperThemeCache, warmAppWallpaper } from "@fest-lib/image";
-import { closeHighestPriority, hasActiveCloseable } from "@fest-lib/lure";
+import { closeHighestPriority, getIgnoreNextPopState, hasActiveCloseable, originalPush } from "@fest-lib/lure";
 import type { ShellId, ShellLayoutConfig, ViewId, ViewOptions } from "shells/types";
 import { ShellBase } from "boot/shells";
 import { SHELL_SLOT } from "boot/shell-slots";
@@ -203,6 +203,10 @@ export class EnvironmentShell extends ShellBase {
         homeMount: HTMLElement;
         shellContext: ViewOptions;
     } | null = null;
+    /** History guard entry pushed while an internal app window is open. */
+    private windowBackGuard = false;
+    private ignoreWindowBackPop = false;
+    private windowBackPopHandler: ((event: PopStateEvent) => void) | null = null;
 
     /** Unused — light-DOM mount builds nodes imperatively (see {@link mount}). */
     protected createLayout(): HTMLElement {
@@ -440,9 +444,18 @@ export class EnvironmentShell extends ShellBase {
             onTaskingChange: (windows) => {
                 this.syncWindowTasks?.(windows);
                 const focused = windows.find((w) => w.focused);
-                if (focused) this.setFocusedTaskId?.(focused.id);
+                if (focused) {
+                    this.setFocusedTaskId?.(focused.id);
+                } else {
+                    this.setFocusedTaskId?.("home");
+                    this.focusedTaskId.value = "home";
+                }
+                this.syncWindowBackGuard(windows);
             }
         });
+
+        this.windowBackPopHandler = (event: PopStateEvent) => this.handleWindowBackPopState(event);
+        window.addEventListener("popstate", this.windowBackPopHandler);
 
         const shellContext = {
             ...this.windowLayer.shellContext,
@@ -547,11 +560,75 @@ export class EnvironmentShell extends ShellBase {
         this.focusedTaskId.value = "home";
         this.currentView.value = "home" as ViewId;
         this.syncLauncherHomeAddressBar();
+        this.syncWindowBackGuard();
         try {
             refreshAppWallpaperPaint();
         } catch {
             /* optional */
         }
+    }
+
+    private hasActiveInternalWindow(windows = this.windowLayer?.listWindowTasks?.() ?? []): boolean {
+        return windows.some((w) => w.visible && !w.minimized);
+    }
+
+    /**
+     * Browser/PWA back has no history entry for in-process env windows. Push a same-URL guard
+     * while an app window is open so Back collapses to Home instead of closing the installed PWA.
+     */
+    private syncWindowBackGuard(windows = this.windowLayer?.listWindowTasks?.() ?? []): void {
+        if (this.hasActiveInternalWindow(windows)) this.ensureWindowBackGuard();
+        else this.clearWindowBackGuard();
+    }
+
+    private ensureWindowBackGuard(): void {
+        if (this.windowBackGuard || typeof history === "undefined" || typeof location === "undefined") return;
+        try {
+            const current =
+                history.state && typeof history.state === "object" ? (history.state as Record<string, unknown>) : {};
+            const push = originalPush ?? history.pushState.bind(history);
+            push.call(history, { ...current, __cwspInternalAppBack: true }, "", location.href);
+            this.windowBackGuard = true;
+        } catch {
+            /* ignore */
+        }
+    }
+
+    private clearWindowBackGuard(): void {
+        if (!this.windowBackGuard) return;
+        this.windowBackGuard = false;
+        try {
+            const state = history.state;
+            const isGuard =
+                Boolean(state) &&
+                typeof state === "object" &&
+                Boolean((state as Record<string, unknown>).__cwspInternalAppBack);
+            if (isGuard) {
+                this.ignoreWindowBackPop = true;
+                history.back();
+            }
+        } catch {
+            this.ignoreWindowBackPop = false;
+        }
+    }
+
+    private handleWindowBackPopState(event: PopStateEvent): void {
+        if (this.ignoreWindowBackPop) {
+            this.ignoreWindowBackPop = false;
+            return;
+        }
+        try {
+            if (getIgnoreNextPopState()) return;
+        } catch {
+            /* ignore */
+        }
+        if (!this.windowBackGuard) return;
+        const state = event.state;
+        if (state && typeof state === "object" && Boolean((state as Record<string, unknown>).__cwspInternalAppBack)) {
+            return;
+        }
+        this.windowBackGuard = false;
+        if (this.hasActiveInternalWindow()) this.focusHome();
     }
 
     private openInWindow(viewId: string, opts?: ViewOptions): void {
@@ -577,6 +654,7 @@ export class EnvironmentShell extends ShellBase {
         }
         this.setFocusedTaskId?.(id === "markdown" ? "viewer" : id);
         this.currentView.value = id as ViewId;
+        this.syncWindowBackGuard();
     }
 
     /**
@@ -694,6 +772,12 @@ export class EnvironmentShell extends ShellBase {
             /* ignore */
         }
         this.wallpaperLifecycleDispose = null;
+        if (this.windowBackPopHandler) {
+            window.removeEventListener("popstate", this.windowBackPopHandler);
+            this.windowBackPopHandler = null;
+        }
+        this.windowBackGuard = false;
+        this.ignoreWindowBackPop = false;
 
         if (
             document.documentElement.dataset.cwspShellRole === "launcher" ||
