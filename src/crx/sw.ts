@@ -1197,8 +1197,144 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 });
 
 // ============================================================================
-// Keyboard commands
+// Action-menu PiP bridge (popup → active tab content context)
 // ============================================================================
+
+/**
+ * Injected into the active tab via `chrome.scripting.executeScript` from the action popup
+ * click. Runs in the extension's isolated world, which keeps the popup click's transient
+ * activation so Document PiP can open. Falls back to a dimmed click overlay if activation
+ * is still rejected. The PiP document embeds the popup page as an extension iframe.
+ */
+function openActionPipInPage(frameUrl: string): string {
+    const host = globalThis as unknown as {
+        documentPictureInPicture?: {
+            requestWindow(options?: {
+                width?: number;
+                height?: number;
+                disallowReturnToOpener?: boolean;
+                preferInitialWindowPlacement?: boolean;
+            }): Promise<Window>;
+        };
+        __crxActionPipWindow?: Window | null;
+    };
+    const api = host.documentPictureInPicture;
+    if (!api || typeof api.requestWindow !== "function") return "unsupported";
+
+    const existing = host.__crxActionPipWindow;
+    if (existing && !existing.closed) {
+        try {
+            existing.close();
+        } catch {
+            /* ignore */
+        }
+    }
+    host.__crxActionPipWindow = null;
+
+    const mount = (win: Window): void => {
+        const doc = win.document;
+        doc.documentElement.style.cssText = "margin:0;width:100%;height:100%;overflow:hidden;background:#16161c;color-scheme:dark;";
+        doc.body.style.cssText = "margin:0;width:100%;height:100%;overflow:hidden;";
+        const frame = doc.createElement("iframe");
+        frame.src = frameUrl;
+        frame.setAttribute("allow", "clipboard-read; clipboard-write");
+        frame.style.cssText = "border:0;display:block;width:100%;height:100%;";
+        doc.body.replaceChildren(frame);
+        host.__crxActionPipWindow = win;
+        win.addEventListener(
+            "pagehide",
+            () => {
+                if (host.__crxActionPipWindow === win) host.__crxActionPipWindow = null;
+            },
+            { once: true }
+        );
+    };
+
+    const request = (): Promise<Window> =>
+        api.requestWindow({
+            width: 400,
+            height: 640,
+            disallowReturnToOpener: true,
+            preferInitialWindowPlacement: true
+        });
+
+    const showOverlay = (): void => {
+        const overlay = document.createElement("div");
+        overlay.setAttribute("role", "button");
+        overlay.setAttribute("tabindex", "0");
+        overlay.setAttribute("aria-label", "Open CWSP action menu in Picture-in-Picture");
+        overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:pointer;display:block;";
+        const shadow = overlay.attachShadow({ mode: "open" });
+        shadow.innerHTML =
+            "<style>" +
+            ":host{display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35);font:600 14px/1.4 system-ui,sans-serif;color:#f1f5f9}" +
+            ".card{max-width:min(320px,86vw);padding:16px 20px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:#16161c;box-shadow:0 18px 44px -18px rgba(0,0,0,.6);text-align:center}" +
+            "</style>" +
+            '<div class="card">Click to open CWSP action menu in Picture-in-Picture</div>';
+        const cleanup = (): void => {
+            overlay.removeEventListener("click", onClick, true);
+            overlay.removeEventListener("keydown", onKey, true);
+            overlay.remove();
+        };
+        const run = (): void => {
+            cleanup();
+            request().then(mount).catch((error) => console.warn("[CWSP-crx] PiP overlay request rejected", error));
+        };
+        const onClick = (ev: Event): void => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            run();
+        };
+        const onKey = (ev: KeyboardEvent): void => {
+            if (ev.key === "Escape") {
+                cleanup();
+                ev.preventDefault();
+                return;
+            }
+            if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                run();
+            }
+        };
+        overlay.addEventListener("click", onClick, true);
+        overlay.addEventListener("keydown", onKey, true);
+        document.documentElement.appendChild(overlay);
+        try {
+            overlay.focus({ preventScroll: true });
+        } catch {
+            /* ignore */
+        }
+    };
+
+    try {
+        // INVARIANT: requestWindow runs synchronously while the popup gesture activation is live.
+        request().then(mount).catch((error) => {
+            const name = error && typeof error === "object" && "name" in error ? String((error as { name: unknown }).name) : "";
+            if (name === "NotAllowedError") showOverlay();
+            else console.warn("[CWSP-crx] PiP request rejected", error);
+        });
+    } catch (error) {
+        showOverlay();
+        console.warn("[CWSP-crx] PiP request threw", error);
+    }
+    return "requested";
+}
+
+function closeActionPipInPage(): string {
+    const host = globalThis as unknown as { __crxActionPipWindow?: Window | null };
+    const win = host.__crxActionPipWindow;
+    host.__crxActionPipWindow = null;
+    if (win && !win.closed) {
+        try {
+            win.close();
+            return "closed";
+        } catch {
+            return "error";
+        }
+    }
+    return "none";
+}
 
 chrome.commands.onCommand.addListener(async (command) => {
     if (command === "crx-snip-text") {
@@ -1330,6 +1466,33 @@ const processWithBuiltInInstruction = async (
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message?.type) return false;
+
+    if (message.type === "crx-action-pip-open") {
+        const tabId = Number(message.tabId);
+        if (!Number.isInteger(tabId) || tabId < 0) {
+            sendResponse({ ok: false, error: "invalid-tab" });
+            return false;
+        }
+        const frameUrl = `${chrome.runtime.getURL("popup/index.html")}?pipFrame=1&tabId=${encodeURIComponent(String(tabId))}`;
+        // INVARIANT: call executeScript synchronously — no await before it, so the popup gesture
+        // activation reaches the injected function and Document PiP can open.
+        chrome.scripting.executeScript({ target: { tabId }, func: openActionPipInPage, args: [frameUrl] })
+            .then((result) => sendResponse({ ok: true, result: result?.[0]?.result ?? null }))
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
+
+    if (message.type === "crx-action-pip-close") {
+        const tabId = Number(message.tabId);
+        if (!Number.isInteger(tabId) || tabId < 0) {
+            sendResponse({ ok: false, error: "invalid-tab" });
+            return false;
+        }
+        chrome.scripting.executeScript({ target: { tabId }, func: closeActionPipInPage })
+            .then((result) => sendResponse({ ok: true, result: result?.[0]?.result ?? null }))
+            .catch((error) => sendResponse({ ok: false, error: String(error) }));
+        return true;
+    }
 
     if (message.type === "crx:file-markdown-open") {
         (async () => {

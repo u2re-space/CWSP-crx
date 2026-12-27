@@ -101,7 +101,8 @@
                 "workers/**/*",
                 "pwa/*",
                 "icons/*",
-                "newtab/*"
+                "newtab/*",
+                "popup/*"
             ],
             "matches": [
                 "http://*/*",

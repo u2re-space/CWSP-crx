@@ -18,6 +18,25 @@ import { createRuntimeChannelModule } from "../shared/runtime";
 
 const isInCrx = typeof chrome !== "undefined" && chrome.runtime?.id;
 
+type DocumentPipApi = {
+    requestWindow(options?: {
+        width?: number;
+        height?: number;
+        disallowReturnToOpener?: boolean;
+        preferInitialWindowPlacement?: boolean;
+    }): Promise<Window>;
+};
+
+function getDocumentPipApi(): DocumentPipApi | null {
+    const api = (globalThis as unknown as { documentPictureInPicture?: DocumentPipApi }).documentPictureInPicture;
+    return typeof api?.requestWindow === "function" ? api : null;
+}
+
+const PIP_FRAME_PARAMS = new URLSearchParams(location.search);
+const IS_PIP_FRAME = PIP_FRAME_PARAMS.get("pipFrame") === "1";
+const PIP_HOST_TAB_ID = Number(PIP_FRAME_PARAMS.get("tabId"));
+const HAS_PIP_HOST_TAB = Number.isInteger(PIP_HOST_TAB_ID) && PIP_HOST_TAB_ID >= 0;
+
 let popupModule: any = null;
 const getModule = async () => {
     if (!popupModule && isInCrx) popupModule = await createRuntimeChannelModule("crx-popup");
@@ -259,7 +278,24 @@ const applyCrxUi = (ui: Partial<CrxUiSettings>) => {
     root.dataset.crxTheme = t.theme || "dark";
     root.dataset.crxFont = t.font || "system";
     root.dataset.crxAccent = t.accent || "blue";
+    if (IS_PIP_FRAME) {
+        const scheme = resolveCrxColorScheme(t.theme);
+        root.style.background = scheme === "light" ? "#ffffff" : "#16161c";
+        root.style.colorScheme = scheme;
+    }
 };
+
+function resolveCrxColorScheme(theme: string | null | undefined): "light" | "dark" {
+    if (theme === "light") return "light";
+    if (theme === "system") {
+        try {
+            return matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        } catch {
+            return "dark";
+        }
+    }
+    return "dark";
+}
 
 // ---------------------------------------------------------------------------
 // Helper: send message to active tab content script, then close popup
@@ -291,6 +327,7 @@ const isUsablePopupTargetTab = (tab: chrome.tabs.Tab | undefined | null) => {
 };
 
 const getActiveTabId = async () => {
+    if (IS_PIP_FRAME && HAS_PIP_HOST_TAB) return PIP_HOST_TAB_ID;
     const direct = await chrome.tabs.query({ active: true, lastFocusedWindow: true, currentWindow: true }).catch(() => []);
     const directTab = direct.find(isUsablePopupTargetTab);
     if (directTab?.id != null) return directTab.id;
@@ -305,7 +342,7 @@ const sendToTab = async (type: string, extra?: Record<string, any>) => {
     } catch (error) {
         console.warn(error);
     }
-    globalThis?.close?.();
+    closeActionSurface();
 };
 
 // ---------------------------------------------------------------------------
@@ -417,7 +454,7 @@ const initSnipActions = () => {
             const tabId = await getActiveTabId();
             if (tabId == null) return;
             await chrome.runtime.sendMessage({ type: "crx-snip-screen-select", tabId }).catch(console.warn);
-            globalThis?.close?.();
+            closeActionSurface();
             return;
         }
 
@@ -427,7 +464,7 @@ const initSnipActions = () => {
 
     selectionBtn?.addEventListener("click", async () => {
         await processSelectedText();
-        globalThis?.close?.();
+        closeActionSurface();
     });
 
     selectionSection?.addEventListener("mouseenter", () => { void refreshSelectionSection(); });
@@ -470,7 +507,7 @@ const initMarkdownViewer = () => {
                 { type: "crx:open-markdown-text", text, filename: file.name },
                 () => {
                     if (chrome.runtime.lastError) return;
-                    globalThis?.close?.();
+                    closeActionSurface();
                 },
             );
         });
@@ -492,7 +529,7 @@ const initWorkCenter = () => {
             const page = chrome.runtime.getURL("workcenter/index.html");
             const url = text ? `${page}?text=${encodeURIComponent(text.slice(0, 8000))}` : page;
             chrome.tabs.create({ url });
-            globalThis?.close?.();
+            closeActionSurface();
         })();
     });
 };
@@ -725,9 +762,109 @@ const initSettingsUI = () => {
 };
 
 // ---------------------------------------------------------------------------
+// Action menu Document PiP (opened by the popup API via the active tab context)
+// ---------------------------------------------------------------------------
+
+function updatePipButton(btn: HTMLButtonElement | null, active: boolean): void {
+    if (!btn) return;
+    btn.textContent = active ? "Exit PiP" : "PiP";
+    btn.title = active ? "Exit Picture-in-picture" : "Picture-in-picture";
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+}
+
+async function closeActionPipSurface(): Promise<void> {
+    if (!HAS_PIP_HOST_TAB) return;
+    try {
+        await chrome.runtime.sendMessage({ type: "crx-action-pip-close", tabId: PIP_HOST_TAB_ID });
+    } catch {
+        /* tab gone */
+    }
+}
+
+/** Close whichever surface owns the action menu: the PiP iframe, or the native popup. */
+function closeActionSurface(): void {
+    if (IS_PIP_FRAME) {
+        void closeActionPipSurface();
+        return;
+    }
+    globalThis?.close?.();
+}
+
+async function openActionPipFromPopup(): Promise<void> {
+    const tabId = await getActiveTabId();
+    if (tabId == null) {
+        try {
+            chrome.notifications.create({
+                type: "basic",
+                iconUrl: "icons/icon.png",
+                title: "CWSP-crx",
+                message: "Picture-in-Picture requires a web page tab."
+            });
+        } catch {
+            /* ignore */
+        }
+        return;
+    }
+    try {
+        const response = await chrome.runtime.sendMessage({ type: "crx-action-pip-open", tabId });
+        if (!response?.ok) {
+            console.warn("[CWSP-crx popup] PiP open failed", response?.error);
+            try {
+                chrome.notifications.create({
+                    type: "basic",
+                    iconUrl: "icons/icon.png",
+                    title: "CWSP-crx",
+                    message: "Picture-in-Picture is unavailable on this page."
+                });
+            } catch {
+                /* ignore */
+            }
+            return;
+        }
+        if (response.result === "unsupported") {
+            console.warn("[CWSP-crx popup] Document PiP is unsupported in this browser");
+            return;
+        }
+        // PiP is owned by the active tab document; the native action popup can close now.
+        globalThis?.close?.();
+    } catch (error) {
+        console.warn("[CWSP-crx popup] PiP open failed", error);
+    }
+}
+
+const initPopupPip = () => {
+    if (IS_PIP_FRAME) {
+        document.body.setAttribute("data-crx-pip-frame", "1");
+        document.documentElement.setAttribute("data-crx-pip-frame", "1");
+        const scheme = resolveCrxColorScheme(document.documentElement.getAttribute("data-crx-theme"));
+        document.documentElement.style.width = "100%";
+        document.documentElement.style.height = "100%";
+        document.documentElement.style.overflow = "hidden";
+        document.documentElement.style.background = scheme === "light" ? "#ffffff" : "#16161c";
+        document.documentElement.style.colorScheme = scheme;
+    }
+    const btn = document.getElementById("popup-pip") as HTMLButtonElement | null;
+    if (!btn) return;
+    if (!IS_PIP_FRAME && !getDocumentPipApi()) {
+        btn.hidden = true;
+        return;
+    }
+    btn.hidden = false;
+    updatePipButton(btn, IS_PIP_FRAME);
+    btn.addEventListener("click", () => {
+        if (IS_PIP_FRAME) {
+            void closeActionPipSurface();
+            return;
+        }
+        void openActionPipFromPopup();
+    });
+};
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
+initPopupPip();
 initAppearance();
 initSnipActions();
 initCopyButtons();
