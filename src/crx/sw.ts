@@ -60,6 +60,197 @@ const SHARE_LANDING_PATH = shareLandingPath("crx");
 
 const isInCrxEnvironment = crxMessaging.isCrxEnvironment();
 
+// ---------------------------------------------------------------------------
+// Installed PWA / app discovery (management API in SW + content-script related apps)
+// ---------------------------------------------------------------------------
+
+type CrxPwaAppRecord = {
+    id: string;
+    name: string;
+    launchUrl?: string;
+    iconUrl?: string;
+    source: "management" | "related";
+    managementId?: string;
+    origin?: string;
+    updatedAt?: number;
+};
+
+const CRX_RELATED_APPS_KEY = "cwsp-crx-related-apps-v1";
+let crxRelatedAppsCache: Record<string, CrxPwaAppRecord> | null = null;
+
+const faviconForPwaUrl = (raw: string): string => {
+    const url = String(raw || "").trim();
+    if (!/^https?:\/\//i.test(url)) return "";
+    try {
+        const host = new URL(url).hostname;
+        return host ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64` : "";
+    } catch {
+        return "";
+    }
+};
+
+const pickManagementIcon = (icons: Array<{ url?: string; size?: number }> | undefined): string => {
+    const rows = (icons || []).filter((row) => String(row?.url || "").trim());
+    if (!rows.length) return "";
+    rows.sort((a, b) => (Number(b?.size) || 0) - (Number(a?.size) || 0));
+    const preferred = rows.find((row) => {
+        const size = Number(row?.size) || 0;
+        return size >= 48 && size <= 128;
+    });
+    return String((preferred || rows[0])?.url || "").trim();
+};
+
+const readRelatedApps = async (): Promise<Record<string, CrxPwaAppRecord>> => {
+    if (crxRelatedAppsCache) return crxRelatedAppsCache;
+    try {
+        const raw = await chrome.storage.local.get(CRX_RELATED_APPS_KEY);
+        const stored = raw?.[CRX_RELATED_APPS_KEY];
+        crxRelatedAppsCache = stored && typeof stored === "object" ? (stored as Record<string, CrxPwaAppRecord>) : {};
+    } catch {
+        crxRelatedAppsCache = {};
+    }
+    return crxRelatedAppsCache;
+};
+
+const mergeRelatedApps = async (items: unknown): Promise<void> => {
+    const rows = Array.isArray(items) ? items : [];
+    if (!rows.length) return;
+    const cache = await readRelatedApps();
+    let changed = false;
+    const now = Date.now();
+    for (const raw of rows) {
+        if (!raw || typeof raw !== "object") continue;
+        const item = raw as Partial<CrxPwaAppRecord>;
+        const id = String(item.id || "").trim();
+        if (!id) continue;
+        const launchUrl = String(item.launchUrl || "").trim();
+        const name = String(item.name || launchUrl || id).trim() || id;
+        cache[id] = {
+            id,
+            name,
+            launchUrl: /^https?:\/\//i.test(launchUrl) ? launchUrl : undefined,
+            iconUrl:
+                String(item.iconUrl || "").trim() ||
+                faviconForPwaUrl(launchUrl) ||
+                undefined,
+            source: "related",
+            origin: String(item.origin || "").trim() || undefined,
+            updatedAt: now
+        };
+        changed = true;
+    }
+    if (!changed) return;
+    const trimmed = Object.values(cache)
+        .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+        .slice(0, 100);
+    crxRelatedAppsCache = Object.fromEntries(trimmed.map((row) => [row.id, row]));
+    try {
+        await chrome.storage.local.set({ [CRX_RELATED_APPS_KEY]: crxRelatedAppsCache });
+    } catch {
+        /* storage best-effort */
+    }
+};
+
+type SwManagementInfo = {
+    id?: string;
+    name?: string;
+    shortName?: string;
+    type?: string;
+    enabled?: boolean;
+    isApp?: boolean;
+    appLaunchUrl?: string;
+    homepageUrl?: string;
+    icons?: Array<{ url?: string; size?: number }>;
+};
+
+const listManagementAppsInSw = async (): Promise<CrxPwaAppRecord[]> => {
+    const mgmt = (
+        globalThis as {
+            chrome?: { management?: { getAll?: () => Promise<SwManagementInfo[]> } };
+        }
+    ).chrome?.management;
+    if (typeof mgmt?.getAll !== "function") return [];
+    const infos = await Promise.race([
+        mgmt.getAll(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("management timeout")), 1500))
+    ]);
+    const ownId = String(chrome?.runtime?.id || "");
+    const out: CrxPwaAppRecord[] = [];
+    const seen = new Set<string>();
+    for (const info of infos || []) {
+        const id = String(info?.id || "").trim();
+        if (!id || id === ownId || seen.has(id)) continue;
+        const type = String(info.type || "").toLowerCase();
+        const isApp =
+            type === "hosted_app" ||
+            type === "packaged_app" ||
+            type === "legacy_packaged_app" ||
+            info.isApp === true ||
+            Boolean(String(info.appLaunchUrl || "").trim());
+        if (!isApp || info.enabled === false) continue;
+        const name = String(info.shortName || info.name || id).trim() || id;
+        const launchUrl = String(info.appLaunchUrl || info.homepageUrl || "").trim();
+        const iconUrl = pickManagementIcon(info.icons) || faviconForPwaUrl(launchUrl);
+        seen.add(id);
+        out.push({
+            id: `management:${id}`,
+            managementId: id,
+            name,
+            launchUrl: launchUrl || undefined,
+            iconUrl: iconUrl || undefined,
+            source: "management",
+            updatedAt: Date.now()
+        });
+    }
+    return out;
+};
+
+const listCrxPwaApps = async (): Promise<CrxPwaAppRecord[]> => {
+    const [mgmt, related] = await Promise.all([
+        listManagementAppsInSw().catch(() => []),
+        readRelatedApps()
+    ]);
+    const map = new Map<string, CrxPwaAppRecord>();
+    const add = (app: CrxPwaAppRecord): void => {
+        const key = app.launchUrl
+            ? `url:${app.launchUrl.replace(/\/+$/g, "")}`
+            : app.managementId
+              ? `mgmt:${app.managementId}`
+              : `id:${app.id}`;
+        if (!map.has(key)) map.set(key, app);
+    };
+    for (const app of mgmt) add(app);
+    for (const app of Object.values(related)) add(app);
+    return Array.from(map.values()).sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+    );
+};
+
+if (isInCrxEnvironment && chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (message?.type === "crx:related-apps") {
+            (async () => {
+                await mergeRelatedApps(message.apps);
+                sendResponse({ ok: true });
+            })().catch((e) => sendResponse({ ok: false, error: String(e) }));
+            return true;
+        }
+        if (message?.type === "crx:pwa-apps:list" || message?.type === "crx:pwa-apps:refresh") {
+            (async () => {
+                try {
+                    const apps = await listCrxPwaApps();
+                    sendResponse({ ok: true, apps });
+                } catch (e) {
+                    sendResponse({ ok: false, apps: [], error: String(e) });
+                }
+            })();
+            return true;
+        }
+        return false;
+    });
+    void listCrxPwaApps().catch(() => undefined);
+}
+
 if (isInCrxEnvironment) {
     // WHY: seed L-110-crx + maintain hub before first connect (shared local Neutralino backend).
     void (async () => {

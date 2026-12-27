@@ -36,6 +36,127 @@ const isFileMarkdownPage = (): boolean => {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Installed related PWA discovery (navigator.getInstalledRelatedApps)
+// ---------------------------------------------------------------------------
+
+type InstalledRelatedAppRow = {
+    platform?: string;
+    id?: string;
+    url?: string;
+    version?: string;
+};
+
+const reportInstalledRelatedApps = async (): Promise<void> => {
+    try {
+        const nav = navigator as Navigator & {
+            getInstalledRelatedApps?: () => Promise<InstalledRelatedAppRow[]>;
+        };
+        if (typeof nav.getInstalledRelatedApps !== "function") return;
+        const related = await nav.getInstalledRelatedApps();
+        if (!Array.isArray(related) || !related.length) return;
+
+        let manifestName = "";
+        let manifestStartUrl = "";
+        let manifestIconUrl = "";
+        try {
+            const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+            if (link?.href) {
+                const response = await fetch(link.href, { credentials: "omit", cache: "force-cache" });
+                if (response.ok) {
+                    const manifest = (await response.json()) as {
+                        name?: string;
+                        short_name?: string;
+                        start_url?: string;
+                        icons?: Array<{ src?: string; sizes?: string }>;
+                    };
+                    const resolveUrl = (value: unknown): string => {
+                        const raw = String(value || "").trim();
+                        if (!raw) return "";
+                        try {
+                            return new URL(raw, link.href).href;
+                        } catch {
+                            return "";
+                        }
+                    };
+                    manifestName = String(manifest.short_name || manifest.name || "").trim();
+                    manifestStartUrl = resolveUrl(manifest.start_url);
+                    const icons = Array.isArray(manifest.icons) ? manifest.icons : [];
+                    const bestIcon = icons.find((icon) => /192|512/.test(String(icon?.sizes || ""))) || icons[0];
+                    manifestIconUrl = resolveUrl(bestIcon?.src);
+                }
+            }
+        } catch {
+            /* manifest optional */
+        }
+
+        const pageTitle =
+            String(
+                document.querySelector('meta[name="application-name"]')?.getAttribute("content") ||
+                    document.title ||
+                    ""
+            ).trim() || "App";
+        const pageIcon =
+            document.querySelector<HTMLLinkElement>('link[rel~="icon" i]')?.href ||
+            document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]')?.href ||
+            "";
+
+        const apps = related
+            .map((row) => {
+                const platform = String(row?.platform || "webapp").toLowerCase();
+                const rawId = String(row?.id || "").trim();
+                const rawUrl = String(row?.url || "").trim();
+                const candidateUrl = [manifestStartUrl, rawUrl, rawId].find((u) =>
+                    /^https?:\/\//i.test(String(u || ""))
+                );
+                const launchUrl = String(candidateUrl || "").trim();
+                let fallbackName = pageTitle;
+                if (launchUrl && fallbackName === "App") {
+                    try {
+                        fallbackName = new URL(launchUrl).hostname;
+                    } catch {
+                        /* keep */
+                    }
+                }
+                let fallbackIcon = manifestIconUrl || pageIcon;
+                if (!fallbackIcon && launchUrl) {
+                    try {
+                        fallbackIcon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(
+                            new URL(launchUrl).hostname
+                        )}&sz=64`;
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                const idKey = rawId || rawUrl || launchUrl;
+                if (!idKey) return null;
+                return {
+                    id: `related:${platform}:${idKey}`,
+                    name: manifestName || fallbackName,
+                    launchUrl: launchUrl || undefined,
+                    iconUrl: fallbackIcon || undefined,
+                    source: "related" as const,
+                    origin: location.origin
+                };
+            })
+            .filter(Boolean);
+        if (!apps.length) return;
+        chrome.runtime.sendMessage({ type: "crx:related-apps", apps }, () => {
+            void chrome.runtime.lastError;
+        });
+    } catch {
+        /* getInstalledRelatedApps may be unavailable or denied */
+    }
+};
+
+if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+        globalThis.setTimeout(() => void reportInstalledRelatedApps(), 250);
+    }, { once: true });
+} else {
+    globalThis.setTimeout(() => void reportInstalledRelatedApps(), 250);
+}
+
 // Overlay: injects shared styles + toast/clipboard receivers only; DOM nodes are created on demand.
 // WHY: file:// markdown is a unique origin — skip overlay so we do not trigger nested file loads.
 if (!isFileMarkdownPage()) initOverlay();

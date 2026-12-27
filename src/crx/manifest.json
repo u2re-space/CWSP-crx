@@ -43,6 +43,7 @@
         "commands",
         "desktopCapture",
         "bookmarks",
+        "management",
         "favicon"
     ],
     "content_security_policy": {

@@ -335,17 +335,18 @@ const { manualChunks: _ignoredCrxManualChunks, ...crxOutputBase } = baseOutput;
             crxCacheReactivityShimPlugin(festObjectCacheShim),
             crxDedupeComServicePlugin(),
             ...basePlugins,
-            // WHY: CRX Vite `root` is `src/crx`; relative `dest: "assets"` lands in package `dist/assets`
-            // (absolute dest was nesting as `dist/assets/assets/`).
+            // WHY: CRX Vite `root` is `src/crx`. static-copy preserves the path
+            // relative to root under `dest`; use "." so wallpaper/rules land at
+            // dist/assets/wallpaper.jpg and dist/rules/markdown-raw.json (no nested dirs).
             viteStaticCopy({
                 targets: [
                     {
                         src: resolve(__dirname, "./assets/wallpaper.jpg"),
-                        dest: "assets",
+                        dest: ".",
                     },
                     {
                         src: resolve(crxRoot, "rules/markdown-raw.json"),
-                        dest: "rules",
+                        dest: ".",
                     },
                 ],
             }),
