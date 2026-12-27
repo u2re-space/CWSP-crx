@@ -4,7 +4,8 @@
  * FullPath: apps/CWSP-crx/scripts/publish-crx.mjs
  * FIND:crx-release
  * TAG:crx,release,pwa-install
- * Reason for changes: Package dist/ as a signed .crx + updates.xml for gateway hosting.
+ * Reason for changes: Pack CRX3 with the `crx` npm module (no Chrome binary), generate the private key
+ *   with openssl, and publish cwsp.crx + cwsp-crx.zip fallback + updates.xml for gateway hosting.
  *
  * Usage:
  *   node scripts/publish-crx.mjs [--dist path] [--dest path] [--key path] [--base-url url] [--dry-run]
@@ -13,12 +14,13 @@
  * Reuse the same key for updates so Chrome accepts the new .crx over the installed version.
  */
 
-import { createHash, createPublicKey } from "node:crypto";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ChromeExtension from "crx";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(HERE, "..");
@@ -36,8 +38,10 @@ const DEFAULT_DEST = path.join(
 );
 const DEFAULT_KEY = path.join(os.homedir(), ".config", "cwsp", "cwsp-crx.pem");
 const DEFAULT_BASE_URL = "https://45.147.121.152:8434";
-const CRX_NAME = "cwsp-crx.crx";
+const CRX_NAME = "cwsp.crx";
+const ZIP_NAME = "cwsp-crx.zip";
 const UPDATES_NAME = "updates.xml";
+const PACK_IGNORE = ["*.crx", "*.zip", "*.br", "*.gz"];
 
 function printHelp() {
     console.log(`publish-crx — package CWSP-crx dist/ for Chrome CRX hosting
@@ -50,7 +54,7 @@ Options:
   --dry-run           Validate inputs and print plan
   --help
 
-Writes ${CRX_NAME}, ${UPDATES_NAME}, latest-crx.json under dest.
+Writes ${CRX_NAME}, ${ZIP_NAME}, ${UPDATES_NAME}, latest-crx.json under dest.
 `);
 }
 
@@ -84,23 +88,7 @@ function parseArgs(argv) {
     return out;
 }
 
-function findChrome() {
-    const candidates = [
-        process.env.CWSP_CHROME_BIN,
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "/usr/bin/google-chrome",
-        "/snap/bin/chromium"
-    ].filter(Boolean);
-    for (const candidate of candidates) {
-        const probe = spawnSync(candidate, ["--version"], { encoding: "utf8" });
-        if (probe.status === 0) return candidate;
-    }
-    throw new Error("No Chrome/Chromium binary found (set CWSP_CHROME_BIN)");
-}
-
+/** Generate the RSA signing key once with openssl; never commit it or expose its contents. */
 function ensureKey(keyPath, dryRun) {
     if (fs.existsSync(keyPath)) return false;
     if (dryRun) return true;
@@ -113,18 +101,11 @@ function ensureKey(keyPath, dryRun) {
     return true;
 }
 
-function extensionIdFromKey(keyPath) {
-    const pem = fs.readFileSync(keyPath, "utf8");
-    const publicDer = createPublicKey(pem).export({ type: "spki", format: "der" });
-    const hex = createHash("sha256").update(publicDer).digest("hex").slice(0, 32);
-    return [...hex].map((char) => String.fromCharCode(97 + parseInt(char, 16))).join("");
+function sha256Buffer(buffer) {
+    return createHash("sha256").update(buffer).digest("hex");
 }
 
-function sha256File(filePath) {
-    return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-}
-
-function main() {
+async function main() {
     const args = parseArgs(process.argv.slice(2));
     if (args.help) {
         printHelp();
@@ -139,81 +120,68 @@ function main() {
     if (!version) throw new Error("dist/manifest.json has no version");
 
     const willCreateKey = ensureKey(args.key, args.dryRun);
-    const extensionId = args.dryRun && !fs.existsSync(args.key) ? "<generated-on-first-publish>" : extensionIdFromKey(args.key);
+    const privateKey = fs.existsSync(args.key) ? fs.readFileSync(args.key) : null;
+    const extensionId = privateKey
+        ? new ChromeExtension().generateAppId(privateKey)
+        : "<generated-on-first-publish>";
     const updateUrl = `${args.baseUrl}/releases/chrome/${UPDATES_NAME}`;
     const crxUrl = `${args.baseUrl}/releases/chrome/${CRX_NAME}`;
+    const zipUrl = `${args.baseUrl}/releases/chrome/${ZIP_NAME}`;
 
     console.log(`[publish-crx] dist=${args.dist}`);
     console.log(`[publish-crx] dest=${args.dest}`);
     console.log(`[publish-crx] version=${version} id=${extensionId}`);
-    console.log(`[publish-crx] key=${args.key}${willCreateKey ? " (new key)" : ""}`);
+    console.log(`[publish-crx] key=${args.key}${willCreateKey ? " (new)" : ""}`);
     console.log(`[publish-crx] codebase=${crxUrl}`);
+    console.log(`[publish-crx] zip=${zipUrl}`);
     if (args.dryRun) {
         console.log("[publish-crx] dry-run — no files written");
         return;
     }
 
-    const chrome = findChrome();
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cwsp-crx-pack-"));
-    const tempExt = path.join(tempRoot, "extension");
-    const profileDir = path.join(tempRoot, "profile");
-    try {
-        fs.cpSync(args.dist, tempExt, {
-            recursive: true,
-            filter: (src) => !/\.(?:br|gz)$/i.test(src)
-        });
-        const packed = spawnSync(
-            chrome,
-            [
-                "--no-sandbox",
-                "--headless=new",
-                `--user-data-dir=${profileDir}`,
-                `--pack-extension=${tempExt}`,
-                `--pack-extension-key=${args.key}`
-            ],
-            { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }
-        );
-        const crxPath = `${tempExt}.crx`;
-        if (packed.status !== 0 || !fs.existsSync(crxPath)) {
-            throw new Error(
-                `Chrome pack-extension failed (status ${packed.status}): ${packed.stderr || packed.stdout || "no output"}`
-            );
-        }
-        fs.mkdirSync(args.dest, { recursive: true });
-        const destCrx = path.join(args.dest, CRX_NAME);
-        fs.copyFileSync(crxPath, destCrx);
-
-        const updatesXml =
-            `<?xml version='1.0' encoding='UTF-8'?>\n` +
-            `<gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>\n` +
-            `  <app appid='${extensionId}'>\n` +
-            `    <updatecheck codebase='${crxUrl}' version='${version}' />\n` +
-            `  </app>\n` +
-            `</gupdate>\n`;
-        fs.writeFileSync(path.join(args.dest, UPDATES_NAME), updatesXml, "utf8");
-        const info = {
-            ok: true,
-            version,
-            extensionId,
-            crx: CRX_NAME,
-            crxUrl,
-            updateUrl,
-            sha256: sha256File(destCrx),
-            size: fs.statSync(destCrx).size,
-            builtAt: new Date().toISOString()
-        };
-        fs.writeFileSync(path.join(args.dest, "latest-crx.json"), `${JSON.stringify(info, null, 2)}\n`, "utf8");
-        console.log(`[publish-crx] wrote ${destCrx}`);
-        console.log(`[publish-crx] wrote ${path.join(args.dest, UPDATES_NAME)}`);
-        console.log(`[publish-crx] sha256=${info.sha256} size=${info.size}`);
-    } finally {
-        fs.rmSync(tempRoot, { recursive: true, force: true });
+    const crx = new ChromeExtension({
+        appId: extensionId,
+        codebase: crxUrl,
+        privateKey,
+        ignore: PACK_IGNORE
+    });
+    await crx.load(args.dist);
+    const zipBuffer = await crx.loadContents();
+    const crxBuffer = await crx.pack(zipBuffer);
+    if (crxBuffer.subarray(0, 4).toString("ascii") !== "Cr24") {
+        throw new Error("Packed artifact is not a CRX3 file");
     }
+    const updatesXml = crx.generateUpdateXML();
+
+    fs.mkdirSync(args.dest, { recursive: true });
+    const destCrx = path.join(args.dest, CRX_NAME);
+    const destZip = path.join(args.dest, ZIP_NAME);
+    fs.writeFileSync(destCrx, crxBuffer);
+    fs.writeFileSync(destZip, zipBuffer);
+    fs.writeFileSync(path.join(args.dest, UPDATES_NAME), updatesXml);
+    const info = {
+        ok: true,
+        version,
+        extensionId,
+        crx: CRX_NAME,
+        crxUrl,
+        zip: ZIP_NAME,
+        zipUrl,
+        updateUrl,
+        sha256: sha256Buffer(crxBuffer),
+        size: crxBuffer.length,
+        zipSha256: sha256Buffer(zipBuffer),
+        zipSize: zipBuffer.length,
+        builtAt: new Date().toISOString()
+    };
+    fs.writeFileSync(path.join(args.dest, "latest-crx.json"), `${JSON.stringify(info, null, 2)}\n`, "utf8");
+    console.log(`[publish-crx] wrote ${destCrx}`);
+    console.log(`[publish-crx] wrote ${destZip}`);
+    console.log(`[publish-crx] wrote ${path.join(args.dest, UPDATES_NAME)}`);
+    console.log(`[publish-crx] sha256=${info.sha256} size=${info.size}`);
 }
 
-try {
-    main();
-} catch (error) {
+main().catch((error) => {
     console.error("[publish-crx]", error instanceof Error ? error.message : error);
     process.exit(1);
-}
+});
