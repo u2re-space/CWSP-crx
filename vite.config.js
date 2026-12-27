@@ -131,7 +131,7 @@ const ALL_VIEW_IDS = ["viewer", "editor", "workcenter", "explorer", "settings", 
 const DEFAULT_VIEWS_BY_MODE = {
     // WHY: NTP Speed Dial opens Explorer (`/bookmarks/`, OPFS `/user/`). Without
     // `explorer` here, `__RS_VIEW_EXPLORER__=false` → no window loader → placeholder.
-    crx: ["viewer", "editor", "workcenter", "explorer", "settings", "history", "home", "print"],
+    crx: ["viewer", "editor", "workcenter", "explorer", "settings", "history", "home", "print", "calendar"],
     // VDS md.u2re.space / /markdown/ — markdown workspace (viewer + workcenter tools).
     markdown: ["viewer", "workcenter", "editor", "settings", "history", "home", "print"],
     "cw-markdown": ["viewer", "workcenter", "editor", "settings", "history", "home", "print"],
