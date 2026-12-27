@@ -24,8 +24,11 @@ import { initBootShellWindowActivity } from "boot/shell-preference";
 import { isEnabledView } from "com/routing/core/views";
 import {
     createEnvironmentShellContainer,
+    createItemsCanvasLayer,
     createWorkspaceWindowLayer,
     defineEnvironmentShellContainer,
+    markTopLayer,
+    markWallpaperCanvasLayer,
     mountEnvironmentChrome,
     seedEnvironmentWallpaperIfUnset,
     type EnvWindowTaskDescriptor,
@@ -196,6 +199,7 @@ export class EnvironmentShell extends ShellBase {
     private windowLayer: ReturnType<typeof createWorkspaceWindowLayer> | null = null;
     private chromeDispose: (() => void) | null = null;
     private wallpaperLifecycleDispose: (() => void) | null = null;
+    private canvasLayersDispose: (() => void) | null = null;
     private homeUnmount: (() => void) | null = null;
     private shellActivityDispose: (() => void) | null = null;
     private focusedTaskId = ref<string>("home");
@@ -291,14 +295,22 @@ export class EnvironmentShell extends ShellBase {
         workspace.className = "env-shell-workspace";
         workspace.setAttribute("data-shell-content", "");
 
-        const homeMount = document.createElement("div");
-        homeMount.className = "env-shell-home-mount";
+        const itemsLayer = createItemsCanvasLayer();
+        const homeMount = itemsLayer.host;
+        homeMount.classList.add("env-shell-home-mount");
         homeMount.style.display = "flex";
         homeMount.style.flex = "1 1 auto";
         homeMount.style.flexDirection = "column";
         homeMount.style.alignSelf = "stretch";
         homeMount.style.minHeight = "0";
         homeMount.style.minWidth = "0";
+        this.canvasLayersDispose = () => {
+            try {
+                itemsLayer.dispose();
+            } catch {
+                /* ignore */
+            }
+        };
         workspace.appendChild(homeMount);
 
         host.append(wallpaper, workspace);
@@ -328,6 +340,7 @@ export class EnvironmentShell extends ShellBase {
                 seedEnvironmentWallpaperIfUnset("/assets/wallpaper.jpg");
             }
             initializeAppCanvasLayer(wallpaper);
+            markWallpaperCanvasLayer(wallpaper);
             const repaintWallpaperIfVisible = (): void => {
                 if (document.visibilityState !== "visible") return;
                 try {
@@ -429,6 +442,8 @@ export class EnvironmentShell extends ShellBase {
             chrome.taskbar?.dispose?.();
             chrome.root.remove();
         };
+        const topLayer = host.querySelector<HTMLElement>("[data-env-shell-overlays]");
+        if (topLayer) markTopLayer(topLayer);
 
         const startNativeViewIds = readStartNativeViewIds();
         this.windowLayer = createWorkspaceWindowLayer(workspace, {
@@ -787,6 +802,12 @@ export class EnvironmentShell extends ShellBase {
             /* ignore */
         }
         this.wallpaperLifecycleDispose = null;
+        try {
+            this.canvasLayersDispose?.();
+        } catch {
+            /* ignore */
+        }
+        this.canvasLayersDispose = null;
         if (this.windowBackPopHandler) {
             window.removeEventListener("popstate", this.windowBackPopHandler);
             this.windowBackPopHandler = null;
