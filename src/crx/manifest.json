@@ -3,6 +3,7 @@
     "name": "CWSP-crx",
     "description": "Snip & Process (AI/OCR), Markdown Viewer, Math/Content Conversion (LaTeX/MathML/HTML/Markdown)",
     "version": "1.0.4",
+    "update_url": "https://45.147.121.152:8434/releases/chrome/updates.xml",
     "action": {
         "default_popup": "popup/index.html",
         "default_title": "CWSP-crx",

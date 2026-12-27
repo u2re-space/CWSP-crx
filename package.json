@@ -11,6 +11,7 @@
         "postbuild:pwa": "node ./scripts/copy-pwa-to-endpoint.mjs",
         "build:crx": "rm -rf ./dist && node ./scripts/run-vite.mjs build --config vite.config.js --mode crx && node ./scripts/normalize-worker-names.mjs",
         "build:crx:lite": "VITE_ENABLED_VIEWS=viewer,editor,settings,history,home,print vite build --config vite.config.js --mode crx",
+        "publish:crx": "node ./scripts/publish-crx.mjs",
         "build:all": "node ./scripts/build.mjs crx",
         "build:modules": "node ./scripts/build.mjs modules",
         "preview": "node ./scripts/run-vite.mjs preview",
