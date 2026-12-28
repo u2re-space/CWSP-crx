@@ -470,6 +470,10 @@ export class EnvironmentShell extends ShellBase {
                 } else {
                     this.setFocusedTaskId?.("home");
                     this.focusedTaskId.value = "home";
+                    /* WHY: last managed window closed from outside (iframe Back message) must reveal Home. */
+                    if (windows.length === 0 && this.currentView.value !== ("home" as ViewId)) {
+                        this.focusHome();
+                    }
                 }
                 this.syncWindowBackGuard(windows);
             }
@@ -543,7 +547,14 @@ export class EnvironmentShell extends ShellBase {
             sp.delete("view");
             const search = sp.toString() ? `?${sp.toString()}` : "";
             let pathname = location.pathname || "/";
-            const seg = pathname.replace(/^\/+|\/+$/g, "").split("/")[0]?.toLowerCase() || "";
+            const routerBase = String(document.documentElement?.dataset?.cwspRouterBase || "")
+                .trim()
+                .replace(/\/+$/, "");
+            const relPath =
+                routerBase && (pathname === routerBase || pathname.startsWith(`${routerBase}/`))
+                    ? pathname.slice(routerBase.length) || "/"
+                    : pathname;
+            const seg = relPath.replace(/^\/+|\/+$/g, "").split("/")[0]?.toLowerCase() || "";
             const viewPaths = new Set([
                 "settings",
                 "explorer",
@@ -555,7 +566,7 @@ export class EnvironmentShell extends ShellBase {
                 "workcenter",
                 "editor"
             ]);
-            if (viewPaths.has(seg)) pathname = "/";
+            if (viewPaths.has(seg)) pathname = routerBase ? `${routerBase}/` : "/";
             const next = `${pathname}${search}`;
             const cur = `${location.pathname}${location.search}`;
             if (cur !== next) {
@@ -649,7 +660,20 @@ export class EnvironmentShell extends ShellBase {
             return;
         }
         this.windowBackGuard = false;
-        if (this.hasActiveInternalWindow()) this.focusHome();
+        if (!this.hasActiveInternalWindow()) return;
+        const active = this.windowLayer?.listWindowTasks?.() ?? [];
+        const iframeWindow =
+            active.find((w) => w.iframe && w.visible !== false && !w.minimized && w.focused) ||
+            active.find((w) => w.iframe && w.visible !== false && !w.minimized);
+        if (iframeWindow) {
+            this.windowLayer?.closeWindow?.(iframeWindow.id);
+            /* WHY: managed close plays exit motion — mount/return Home after teardown. */
+            setTimeout(() => {
+                if (!this.hasActiveInternalWindow()) this.focusHome();
+            }, 220);
+            return;
+        }
+        this.focusHome();
     }
 
     private openInWindow(viewId: string, opts?: ViewOptions): void {
