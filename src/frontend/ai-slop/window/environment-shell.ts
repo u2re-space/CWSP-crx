@@ -366,6 +366,10 @@ export class EnvironmentShell extends ShellBase {
             const loader = CWSP_VIEW_LOADERS[id];
             if (loader) loaders[id] = loader;
         }
+        /* Window titlebar menu can open Settings/History even when shell nav hides them. */
+        for (const id of ["settings", "history"] as const) {
+            if (!loaders[id] && CWSP_VIEW_LOADERS[id]) loaders[id] = CWSP_VIEW_LOADERS[id];
+        }
         if (loaders.viewer) loaders.markdown = loaders.viewer;
 
         const mobileMq = matchMedia("(max-width: 640px)");
