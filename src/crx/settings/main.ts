@@ -57,7 +57,9 @@ registerSettingsContribution({
             settingsTextField(
                 "Local hub URL (Neutralino / desk backend)",
                 "shell.localHubUrl",
-                CRX_LOCAL_HUB_URL
+                CRX_LOCAL_HUB_URL,
+                "text",
+                "url"
             ),
             settingsHint(
                 "WebSocket hub for this extension only (L-110-crx). Default https://127.0.0.1:8434/. Independent from CWSP → Relay / gateway (Neutralino portable). Non-loopback hubs still use the CWSP ecosystem token for auth."
